@@ -32,9 +32,13 @@
 //!     diff_graphs(&source, &target, &config, writer.as_mut()).await
 //! }
 //! ```
+//!
+//! For very large graphs, use a [`GraphDiffer`] to first compare the node and relationship
+//! [`GraphDiffer::counts`], then drill down into individual labels and types.
 
 use async_stream::try_stream;
 use async_trait::async_trait;
+use futures::future::try_join_all;
 use futures::stream::{Stream, StreamExt};
 use neo4rs::{ConfigBuilder, Graph, Query};
 use regex::Regex;
@@ -52,153 +56,309 @@ use tracing::{debug, info, warn};
 
 /// Compares the *source* and *target* *Neo4j* graphs using the `config`, then outputs the
 /// differences using the `writer`.
+///
+/// This is a convenience wrapper for [`GraphDiffer::connect`] followed by
+/// [`GraphDiffer::diff_all`]. Use a [`GraphDiffer`] directly to compare very large graphs
+/// incrementally, starting from [`GraphDiffer::counts`].
 pub async fn diff_graphs(
     source: &GraphConfig,
     target: &GraphConfig,
     config: &DiffConfig,
     writer: &mut dyn DiffWriter,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    info!("Connecting to source: {}", source.uri());
-    info!("Connecting to target: {}", target.uri());
-    let (source_graph, target_graph) = tokio::try_join!(source.connect(), target.connect())?;
-    info!("Discovering schema...");
-    let schema = discover_schema(&source_graph, &target_graph, config).await?;
-    info!(
-        "Schema: {} node labels, {} relationship types, {} constraints",
-        schema.nodes.len(),
-        schema.relationships.len(),
-        schema.identifiers.len()
-    );
-    if !schema.source_only_nodes.is_empty() || !schema.target_only_nodes.is_empty() {
-        debug!(
-            "Source-only labels: {:?}, Target-only labels: {:?}",
-            schema.source_only_nodes, schema.target_only_nodes
-        );
-    }
-    if !schema.source_only_rels.is_empty() || !schema.target_only_rels.is_empty() {
-        debug!(
-            "Source-only rel types: {:?}, Target-only rel types: {:?}",
-            schema.source_only_rels, schema.target_only_rels
-        );
-    }
+    GraphDiffer::connect(source, target, config)
+        .await?
+        .diff_all(writer)
+        .await
+}
 
-    // report schema-level differences (labels/types that exist in only one graph)
-    let schema_diffs = schema
-        .source_only_nodes
-        .iter()
-        .map(|l| Diff::SourceNodeLabel { label: l.clone() })
-        .chain(
-            schema
-                .target_only_nodes
-                .iter()
-                .map(|l| Diff::TargetNodeLabel { label: l.clone() }),
-        )
-        .chain(
-            schema
-                .source_only_rels
-                .iter()
-                .map(|t| Diff::SourceRelationshipType {
-                    relationship_type: t.clone(),
-                }),
-        )
-        .chain(
-            schema
-                .target_only_rels
-                .iter()
-                .map(|t| Diff::TargetRelationshipType {
-                    relationship_type: t.clone(),
-                }),
+/// A connected comparison session between a *source* and *target* *Neo4j* graph.
+///
+/// Connecting discovers the schema (node labels, relationship types, and constraints) of both
+/// graphs once. Afterwards, the graphs can be compared incrementally, which is useful for very
+/// large graphs:
+///
+/// 1. [`GraphDiffer::counts`] cheaply compares the number of nodes per label and relationships
+///    per type.
+/// 2. [`GraphDiffer::diff_nodes`] and [`GraphDiffer::diff_relationships`] compute the full
+///    differences of a single label or type on demand.
+///
+/// ```rust,no_run
+/// use neodiff::{new_jsonl_writer, DiffConfig, EntityKind, GraphConfig, GraphDiffer};
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+///     let source = GraphConfig::new("bolt://source:7687", "neo4j", "pass", None);
+///     let target = GraphConfig::new("bolt://target:7687", "neo4j", "pass", None);
+///     let differ = GraphDiffer::connect(&source, &target, &DiffConfig::default()).await?;
+///     let mut writer = new_jsonl_writer(std::io::stdout());
+///     // only drill down into the labels and types whose counts differ
+///     for count in differ.counts().await?.iter().filter(|c| c.differs()) {
+///         match count.kind {
+///             EntityKind::Node => differ.diff_nodes(&count.name, writer.as_mut()).await?,
+///             EntityKind::Relationship => {
+///                 differ.diff_relationships(&count.name, writer.as_mut()).await?
+///             }
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
+pub struct GraphDiffer {
+    source: Graph,
+    target: Graph,
+    config: DiffConfig,
+    schema: Schema,
+}
+
+impl GraphDiffer {
+    /// Connects to the *source* and *target* graphs and discovers their schema.
+    pub async fn connect(
+        source: &GraphConfig,
+        target: &GraphConfig,
+        config: &DiffConfig,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        info!("Connecting to source: {}", source.uri());
+        info!("Connecting to target: {}", target.uri());
+        let (source, target) = tokio::try_join!(source.connect(), target.connect())?;
+        info!("Discovering schema...");
+        let schema = discover_schema(&source, &target, config).await?;
+        info!(
+            "Schema: {} node labels, {} relationship types, {} constraints",
+            schema.nodes.len(),
+            schema.relationships.len(),
+            schema.identifiers.len()
         );
-    for diff in schema_diffs {
-        if config.should_emit(&diff) {
-            writer.write(&diff).await?;
+        if !schema.source_only_nodes.is_empty() || !schema.target_only_nodes.is_empty() {
+            debug!(
+                "Source-only labels: {:?}, Target-only labels: {:?}",
+                schema.source_only_nodes, schema.target_only_nodes
+            );
         }
+        if !schema.source_only_rels.is_empty() || !schema.target_only_rels.is_empty() {
+            debug!(
+                "Source-only rel types: {:?}, Target-only rel types: {:?}",
+                schema.source_only_rels, schema.target_only_rels
+            );
+        }
+        Ok(Self {
+            source,
+            target,
+            config: config.clone(),
+            schema,
+        })
     }
 
-    // compare nodes by label using sorted merge
-    let total_entities = schema.nodes.len() + schema.relationships.len();
-    for (i, label) in schema.nodes.iter().enumerate() {
-        let id_props = schema.identifiers.get(label);
+    /// Returns the (sorted) node labels present in either graph, after
+    /// [`DiffConfig`] filtering.
+    pub fn node_labels(&self) -> &[String] {
+        &self.schema.nodes
+    }
+
+    /// Returns the (sorted) relationship types present in either graph, after
+    /// [`DiffConfig`] filtering.
+    pub fn relationship_types(&self) -> &[String] {
+        &self.schema.relationships
+    }
+
+    /// Counts the nodes per [`GraphDiffer::node_labels`] and relationships per
+    /// [`GraphDiffer::relationship_types`] in both graphs.
+    ///
+    /// The counts cover the same entities as [`GraphDiffer::diff_nodes`] and
+    /// [`GraphDiffer::diff_relationships`]: nodes of a label with a unique constraint are only
+    /// counted when they have the first key property.
+    ///
+    /// Unfiltered counts are served by the *Neo4j* count store, so they are cheap regardless of
+    /// graph size. Node counts are a label scan for labels with a unique constraint, and
+    /// relationship counts are a full scan when [`DiffConfig::include_node_labels`] or
+    /// [`DiffConfig::exclude_node_labels`] filter the relationship endpoints.
+    ///
+    /// Equal counts don't imply equal entities, since property modifications, or the same
+    /// number of additions and removals, leave the counts unchanged.
+    pub async fn counts(&self) -> Result<Vec<EntityCount>, Box<dyn Error + Send + Sync>> {
+        let label_filter = build_label_filter(&self.config);
+        let nodes = self.schema.nodes.iter().map(|label| {
+            let id_props = self.schema.identifiers.get(label);
+            let query = format!("{} RETURN count(n) AS count", match_nodes(label, id_props));
+            self.count(EntityKind::Node, label, query)
+        });
+        let rels = self.schema.relationships.iter().map(|rel_type| {
+            let query = format!(
+                "MATCH (s)-[r:{}]->(e){label_filter} RETURN count(r) AS count",
+                quote(rel_type)
+            );
+            self.count(EntityKind::Relationship, rel_type, query)
+        });
+        let (nodes, rels) = tokio::try_join!(try_join_all(nodes), try_join_all(rels))?;
+        Ok(nodes.into_iter().chain(rels).collect())
+    }
+
+    async fn count(
+        &self,
+        kind: EntityKind,
+        name: &str,
+        query: String,
+    ) -> Result<EntityCount, Box<dyn Error + Send + Sync>> {
+        let (source, target) = tokio::try_join!(
+            query_count(&self.source, &query),
+            query_count(&self.target, &query)
+        )?;
+        Ok(EntityCount {
+            kind,
+            name: name.to_string(),
+            source,
+            target,
+        })
+    }
+
+    /// Writes the schema differences, which are the node labels and relationship types that
+    /// exist in only one graph.
+    pub async fn diff_schema(
+        &self,
+        writer: &mut dyn DiffWriter,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let schema = &self.schema;
+        let diffs = schema
+            .source_only_nodes
+            .iter()
+            .map(|l| Diff::SourceNodeLabel { label: l.clone() })
+            .chain(
+                schema
+                    .target_only_nodes
+                    .iter()
+                    .map(|l| Diff::TargetNodeLabel { label: l.clone() }),
+            )
+            .chain(
+                schema
+                    .source_only_rels
+                    .iter()
+                    .map(|t| Diff::SourceRelationshipType {
+                        relationship_type: t.clone(),
+                    }),
+            )
+            .chain(
+                schema
+                    .target_only_rels
+                    .iter()
+                    .map(|t| Diff::TargetRelationshipType {
+                        relationship_type: t.clone(),
+                    }),
+            );
+        for diff in diffs {
+            if self.config.should_emit(&diff) {
+                writer.write(&diff).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the differences between the nodes with the `label` in both graphs.
+    pub async fn diff_nodes(
+        &self,
+        label: &str,
+        writer: &mut dyn DiffWriter,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let id_props = self.schema.identifiers.get(label).filter(|p| !p.is_empty());
+        let identity = id_props.map_or("properties hash".to_string(), |props| {
+            format!("key: {}", props.join(", "))
+        });
+        info!("Diffing nodes :{} ({})", label, identity);
         // only use similarity matching for nodes without unique constraints
-        let similarity = if id_props.is_none_or(|p| p.is_empty()) {
-            config.similarity_threshold
+        let similarity = if id_props.is_none() {
+            self.config.similarity_threshold
         } else {
             0
         };
-        if let Some(props) = id_props.filter(|p| !p.is_empty()) {
-            info!(
-                neodiff.progress = i + 1,
-                neodiff.total = total_entities,
-                "Diffing nodes :{} (key: {})",
-                label,
-                props.join(", ")
-            );
-        } else {
-            info!(
-                neodiff.progress = i + 1,
-                neodiff.total = total_entities,
-                "Diffing nodes :{} (properties hash)",
-                label
-            );
-        }
+        let exclude = &self.config.exclude_property_keys;
         diff_stream(
             label,
-            stream_nodes(
-                &source_graph,
-                label,
-                id_props,
-                &config.exclude_property_keys,
-            ),
-            stream_nodes(
-                &target_graph,
-                label,
-                id_props,
-                &config.exclude_property_keys,
-            ),
+            stream_nodes(&self.source, label, id_props, exclude),
+            stream_nodes(&self.target, label, id_props, exclude),
             writer,
-            config.max_diffs_per_entity,
-            &config.include_diffs,
+            self.config.max_diffs_per_entity,
+            &self.config.include_diffs,
             similarity,
         )
-        .await?;
+        .await
     }
 
-    // compare relationships by type using sorted merge
-    let node_count = schema.nodes.len();
-    for (i, rel_type) in schema.relationships.iter().enumerate() {
-        info!(
-            neodiff.progress = node_count + i + 1,
-            neodiff.total = total_entities,
-            "Diffing relationships [:{}]",
-            rel_type
-        );
+    /// Writes the differences between the relationships with the `rel_type` in both graphs.
+    pub async fn diff_relationships(
+        &self,
+        rel_type: &str,
+        writer: &mut dyn DiffWriter,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        info!("Diffing relationships [:{}]", rel_type);
+        let (config, identifiers) = (&self.config, &self.schema.identifiers);
+        let exclude = &config.exclude_property_keys;
         diff_stream(
             rel_type,
-            stream_relationships(
-                &source_graph,
-                rel_type,
-                &config.exclude_property_keys,
-                config,
-                &schema.identifiers,
-            ),
-            stream_relationships(
-                &target_graph,
-                rel_type,
-                &config.exclude_property_keys,
-                config,
-                &schema.identifiers,
-            ),
+            stream_relationships(&self.source, rel_type, exclude, config, identifiers),
+            stream_relationships(&self.target, rel_type, exclude, config, identifiers),
             writer,
             config.max_diffs_per_entity,
             &config.include_diffs,
             config.similarity_threshold,
         )
-        .await?;
+        .await
     }
 
-    info!("Comparison complete");
-    writer.summarize().await?;
-    Ok(())
+    /// Writes all differences, which are the [`GraphDiffer::diff_schema`] differences followed
+    /// by the [`GraphDiffer::diff_nodes`] and [`GraphDiffer::diff_relationships`] differences of
+    /// every label and type, then calls [`DiffWriter::summarize`].
+    pub async fn diff_all(
+        &self,
+        writer: &mut dyn DiffWriter,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.diff_schema(writer).await?;
+        for label in &self.schema.nodes {
+            self.diff_nodes(label, writer).await?;
+        }
+        for rel_type in &self.schema.relationships {
+            self.diff_relationships(rel_type, writer).await?;
+        }
+        info!("Comparison complete");
+        writer.summarize().await?;
+        Ok(())
+    }
+}
+
+/// The kind of graph entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    /// A node, grouped by label.
+    Node,
+    /// A relationship, grouped by type.
+    Relationship,
+}
+
+/// The number of nodes with a label, or relationships with a type, in both graphs.
+///
+/// Produced by [`GraphDiffer::counts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EntityCount {
+    /// Whether [`EntityCount::name`] is a node label or relationship type.
+    pub kind: EntityKind,
+    /// The node label or relationship type.
+    pub name: String,
+    /// The number of entities in the *source* graph.
+    pub source: u64,
+    /// The number of entities in the *target* graph.
+    pub target: u64,
+}
+
+impl EntityCount {
+    /// Returns `true` if the *source* and *target* counts differ.
+    pub fn differs(&self) -> bool {
+        self.source != self.target
+    }
+
+    /// Returns the *target* count minus the *source* count.
+    pub fn delta(&self) -> i64 {
+        self.target as i64 - self.source as i64
+    }
 }
 
 /// Connection configuration for a *Neo4j* [`Graph`].
@@ -703,6 +863,15 @@ async fn query_names(
     Ok(names)
 }
 
+async fn query_count(graph: &Graph, query: &str) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    let mut result = graph.execute(Query::new(query.to_string())).await?;
+    let count = match result.next().await? {
+        Some(row) => row.get::<i64>("count")?,
+        None => 0,
+    };
+    Ok(u64::try_from(count).unwrap_or_default())
+}
+
 async fn query_constraints(
     graph: &Graph,
 ) -> Result<HashMap<String, Vec<String>>, Box<dyn Error + Send + Sync>> {
@@ -1103,24 +1272,24 @@ fn stream_nodes<'a>(
 ) -> BoxStream<'a, Node> {
     Box::pin(try_stream! {
         let props_expr = build_props_expr("properties(n)", exclude_patterns);
+        let match_clause = match_nodes(label, id_props);
 
         // use constraint properties as identity if available; otherwise hash all properties
         let query = match id_props {
             Some(props) if !props.is_empty() => {
                 let id_expr = props.iter()
-                    .map(|p| format!("coalesce(toString(n.{}),'')", p))
+                    .map(|p| format!("coalesce(toString(n.{}),'')", quote(p)))
                     .collect::<Vec<_>>()
                     .join("+'::'+");
                 Query::new(format!(
-                    "MATCH (n:{label}) WHERE n.{} IS NOT NULL \
+                    "{match_clause} \
                      WITH n, ({id_expr}) AS __id \
                      RETURN __id, elementId(n) AS element_id, {props_expr} AS props \
-                     ORDER BY __id",
-                    props[0]
+                     ORDER BY __id"
                 ))
             }
             _ => Query::new(format!(
-                "MATCH (n:{label}) \
+                "{match_clause} \
                  WITH n, {props_expr} AS props \
                  WITH n, props, apoc.hashing.fingerprint(props) AS __id \
                  RETURN __id, elementId(n) AS element_id, props \
@@ -1154,6 +1323,7 @@ fn stream_relationships<'a>(
         let start_id_expr = build_node_identity_expr("s", identifiers, exclude_patterns);
         let end_id_expr = build_node_identity_expr("e", identifiers, exclude_patterns);
 
+        let rel_type = quote(rel_type);
         let query = Query::new(format!(
             "MATCH (s)-[r:{rel_type}]->(e){label_filter} \
              WITH r, s, e, \
@@ -1187,6 +1357,27 @@ fn stream_relationships<'a>(
             };
         }
     })
+}
+
+/// Builds the *MATCH* clause that binds `n` to the compared nodes with the `label`. Nodes
+/// that lack the first key property of a unique constraint aren't compared.
+fn match_nodes(label: &str, id_props: Option<&Vec<String>>) -> String {
+    let label = quote(label);
+    match id_props.and_then(|props| props.first()) {
+        Some(key) => format!("MATCH (n:{label}) WHERE n.{} IS NOT NULL", quote(key)),
+        None => format!("MATCH (n:{label})"),
+    }
+}
+
+/// Quotes a label, relationship type or property key as a *Cypher* identifier, so names that
+/// aren't plain identifiers (e.g., `Order-Item`) don't break the query.
+fn quote(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Formats the text as a *Cypher* string literal.
+fn string_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Builds a *WHERE* clause that filters relationships by endpoint node labels.
@@ -1232,16 +1423,21 @@ fn build_node_identity_expr(
 
         // condition: label present AND first id property is not null
         let condition = format!(
-            "'{}' IN labels({}) AND {}.{} IS NOT NULL",
-            label, node_var, node_var, props[0]
+            "{node_var}:{} AND {node_var}.{} IS NOT NULL",
+            quote(label),
+            quote(&props[0])
         );
 
         // identity: "Label:" + concatenated property values
         let prop_values: Vec<_> = props
             .iter()
-            .map(|p| format!("coalesce(toString({}.{}), '')", node_var, p))
+            .map(|p| format!("coalesce(toString({node_var}.{}), '')", quote(p)))
             .collect();
-        let id_value = format!("'{}:' + {}", label, prop_values.join(" + '::' + "));
+        let id_value = format!(
+            "{} + {}",
+            string_literal(&format!("{label}:")),
+            prop_values.join(" + '::' + ")
+        );
 
         cases.push(format!("WHEN {} THEN {}", condition, id_value));
     }
@@ -1419,6 +1615,17 @@ mod tests {
             let mut writer = TestWriter::new();
             diff_graphs(&source, &target, &config, &mut writer).await?;
             Ok(writer)
+        }
+    }
+
+    impl TestEnv {
+        async fn differ(
+            &self,
+            config: &DiffConfig,
+        ) -> Result<GraphDiffer, Box<dyn Error + Send + Sync>> {
+            let source = GraphConfig::new(&self.source_uri, "neo4j", "password", None);
+            let target = GraphConfig::new(&self.target_uri, "neo4j", "password", None);
+            GraphDiffer::connect(&source, &target, config).await
         }
     }
 
@@ -1978,6 +2185,143 @@ mod tests {
         assert_eq!(source_count, 1, "Expected 1 SourceNode diff");
         assert_eq!(target_count, 1, "Expected 1 TargetNode diff");
 
+        Ok(())
+    }
+
+    fn find_count<'a>(counts: &'a [EntityCount], name: &str) -> &'a EntityCount {
+        counts.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_counts() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let guard = get_env().await?;
+        let env = guard.as_ref().unwrap();
+        env.clear().await?;
+        env.both(&["CREATE (:Person {name: 'Alice'})-[:KNOWS]->(:Person {name: 'Bob'})"])
+            .await?;
+        env.target(&["CREATE (:Person {name: 'Carol'}), (:Movie {title: 'Test Movie'})"])
+            .await?;
+        let counts = env.differ(&DiffConfig::default()).await?.counts().await?;
+
+        let person = find_count(&counts, "Person");
+        assert_eq!(
+            (person.kind, person.source, person.target),
+            (EntityKind::Node, 2, 3)
+        );
+        assert_eq!(person.delta(), 1);
+        let movie = find_count(&counts, "Movie");
+        assert_eq!((movie.source, movie.target), (0, 1));
+        let knows = find_count(&counts, "KNOWS");
+        assert_eq!(
+            (knows.kind, knows.source, knows.target),
+            (EntityKind::Relationship, 1, 1)
+        );
+        assert!(!knows.differs());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_counts_exclude_labels() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let guard = get_env().await?;
+        let env = guard.as_ref().unwrap();
+        env.clear().await?;
+        env.both(&["CREATE (:Person {name: 'Alice'})-[:LIKES]->(:Person {name: 'Bob'})"])
+            .await?;
+        env.target(&["CREATE (:Person {name: 'Carol'})-[:LIKES]->(:Movie {title: 'Test'})"])
+            .await?;
+        let config = DiffConfig::new(
+            vec![],
+            vec!["Movie".into()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+        )?;
+        let counts = env.differ(&config).await?.counts().await?;
+
+        // relationships to excluded labels aren't counted
+        assert!(!find_count(&counts, "LIKES").differs());
+        assert!(counts.iter().all(|c| c.name != "Movie"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_counts_match_constrained_diff() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let guard = get_env().await?;
+        let env = guard.as_ref().unwrap();
+        env.clear().await?;
+        env.both(&[
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (a:Account) REQUIRE (a.email) IS UNIQUE",
+            "CREATE (:Account {email: 'alice@example.com'})",
+        ])
+        .await?;
+        // a unique constraint allows a missing key, but such nodes aren't compared
+        env.target(&["CREATE (:Account {name: 'Bob'})"]).await?;
+        let differ = env.differ(&DiffConfig::default()).await?;
+
+        assert!(!find_count(&differ.counts().await?, "Account").differs());
+        let mut writer = TestWriter::new();
+        differ.diff_nodes("Account", &mut writer).await?;
+        assert!(writer.diffs().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_diff_names_needing_quotes() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let guard = get_env().await?;
+        let env = guard.as_ref().unwrap();
+        env.clear().await?;
+        env.both(&[
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (i:`Line Item`) REQUIRE (i.`item-id`) IS UNIQUE",
+            "CREATE (:`Order-Item` {sku: 'a'})-[:`PART OF`]->(:`Line Item` {`item-id`: 1})",
+        ])
+        .await?;
+        env.target(&[
+            "CREATE (:`Order-Item` {sku: 'b'})-[:`PART OF`]->(:`Line Item` {`item-id`: 2})",
+        ])
+        .await?;
+        let differ = env.differ(&DiffConfig::default()).await?;
+
+        let counts = differ.counts().await?;
+        assert_eq!(find_count(&counts, "Order-Item").target, 2);
+        assert_eq!(find_count(&counts, "PART OF").target, 2);
+        let mut writer = TestWriter::new();
+        differ.diff_nodes("Line Item", &mut writer).await?;
+        differ.diff_relationships("PART OF", &mut writer).await?;
+        let summary = writer.summarize().await?;
+        assert_eq!((summary.nodes_added, summary.relationships_added), (1, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_diff_single_label() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let guard = get_env().await?;
+        let env = guard.as_ref().unwrap();
+        env.clear().await?;
+        env.both(&["CREATE (:Person {name: 'Alice'})-[:KNOWS]->(:Person {name: 'Bob'})"])
+            .await?;
+        env.target(&[
+            "CREATE (:Person {name: 'Carol'})",
+            "CREATE (:Movie {title: 'Test Movie'})",
+            "MATCH (a:Person {name: 'Alice'}), (c:Person {name: 'Carol'}) \
+                 CREATE (a)-[:KNOWS]->(c)",
+        ])
+        .await?;
+        let differ = env.differ(&DiffConfig::default()).await?;
+
+        let mut writer = TestWriter::new();
+        differ.diff_nodes("Person", &mut writer).await?;
+        assert!(matches!(
+            writer.diffs().as_slice(),
+            [Diff::TargetNode { label, .. }] if label == "Person"
+        ));
+
+        let mut writer = TestWriter::new();
+        differ.diff_relationships("KNOWS", &mut writer).await?;
+        let summary = writer.summarize().await?;
+        assert_eq!((summary.total(), summary.relationships_added), (1, 1));
         Ok(())
     }
 

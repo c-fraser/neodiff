@@ -32,12 +32,14 @@ A convenient and efficient tool for identifying the differences between Neo4j gr
   handles
   fuzzy pairing of fingerprint-identified nodes above a configurable threshold.
 * **TUI Threading Model**: The TUI renders on a dedicated sync thread; the async diff engine runs on the tokio thread
-  pool. They communicate via `mpsc::UnboundedChannel<TuiMessage>` and share `Arc<StdMutex<TuiState>>`. Tracing events
-  are
-  forwarded to the TUI log panel via a custom `TuiTracingLayer`.
+  pool. The engine sends `TuiMessage`s over an `mpsc::UnboundedChannel`, the TUI sends drill-down requests (an
+  `EntityKey`) back over a second channel, and both share `Arc<StdMutex<TuiState>>`. Tracing events are forwarded to
+  the TUI log panel via a custom `TuiTracingLayer`.
+* **Counts-First Drill-Down**: The TUI first shows the node counts per label and relationship counts per type
+  (`GraphDiffer::counts`). Expanding a label or type requests its full diff, which runs one at a time on the engine.
 * **Sled-Backed Diff Storage**: The TUI writes diffs to a temporary sled database keyed by monotonically increasing
   `u64` sequences. Only a lightweight `DiffIndex` is kept in memory; diffs are loaded lazily at render time, bounded by
-  `TREE_PAGE_SIZE` and `REL_PAGE_SIZE`.
+  `TREE_PAGE_SIZE` per label or type.
 
 ## Development Notes
 

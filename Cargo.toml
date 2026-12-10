@@ -2,9 +2,9 @@
 name = "neodiff"
 description = "Neo4j graph comparison tool"
 authors = ["c-fraser <cfraser888@gmail.com>"]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 license = "Apache-2.0"
 readme = "README.md"
 documentation = "https://docs.rs/neodiff"
@@ -14,27 +14,27 @@ categories = ["database", "command-line-utilities"]
 
 [dependencies]
 neo4rs = "0.8.0"
-tokio = { version = "1.49.0", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 futures = "0.3"
 async-stream = "0.3"
 async-trait = "0.1.92"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4.5.0", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 regex = "1"
-ratatui = "0.30.0"
+ratatui = "0.30.2"
 crossterm = "0.29.0"
-tui-tree-widget = "0.24.0"
+tui-tree-widget = "0.24.1"
 url = "2"
 percent-encoding = "2"
 arboard = "3"
-strum = "0.27.2"
-strum_macros = "0.27.2"
-similar = "2"
+strum = "0.28.0"
+strum_macros = "0.28.0"
+similar = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 sled = "0.34"
 
 [dev-dependencies]
-testcontainers = { version = "0.26.3", features = ["reusable-containers"] }
-testcontainers-modules = { version = "0.14.0", features = ["neo4j"] }
+testcontainers = { version = "0.27.3", features = ["reusable-containers"] }
+testcontainers-modules = { version = "0.15.0", features = ["neo4j"] }
