@@ -18,3 +18,4 @@ eggs/
 venv/
 .uv/
 .zig-cache/
+/result

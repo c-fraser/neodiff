@@ -14,7 +14,9 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: check code
-        run: make check
+      - name: install nix
+        uses: cachix/install-nix-action@v31
+      - name: lint code
+        run: nix develop -c just lint
       - name: run tests
-        run: make test
+        run: nix develop -c just test

@@ -15,10 +15,14 @@ A convenient and efficient tool for identifying the differences between Neo4j gr
 
 ## Development Commands
 
-### Rust Development
+The Rust toolchain, [`just`](https://github.com/casey/just), and the other tools come from the Nix dev shell
+(`nix develop`, or `nix develop -c <cmd>` for one-off commands). `just` recipes wrap the commands (`just --list`).
 
-* Check, format, and lint code: `make check`
-* Run tests: `make test`
+* Format code: `just format`
+* Check formatting and lint code: `just lint`
+* Run tests (requires docker): `just test`
+* Lint, test, and build the release binary: `just build`
+* Verify the Nix package: `nix build`
 
 ## Key Technical Details
 

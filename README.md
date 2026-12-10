@@ -20,7 +20,16 @@ A tool to compare and display differences between [Neo4j](http://neo4j.com/) gra
 cargo install neodiff
 ```
 
-> Requires [Rust](https://rust-lang.org/) *1.85+*.
+> Requires [Rust](https://rust-lang.org/) *1.88+*.
+
+### Nix
+
+```shell
+# run without installing
+nix run github:c-fraser/neodiff
+# or, add it to your profile
+nix profile add github:c-fraser/neodiff
+```
 
 ### Releases
 
